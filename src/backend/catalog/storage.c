@@ -32,6 +32,9 @@
 #include "storage/freespace.h"
 #include "storage/proc.h"
 #include "storage/smgr.h"
+#ifdef USE_UMBRA
+#include "storage/umbra.h"
+#endif
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -77,6 +80,26 @@ typedef struct PendingRelSync
 static PendingRelDelete *pendingDeletes = NULL; /* head of linked list */
 static HTAB *pendingSyncHash = NULL;
 
+
+#ifdef USE_UMBRA
+/*
+ * Reset selectors at the logical boundaries recorded by truncate WAL.  Redo
+ * must do this even when an auxiliary fork is missing or already shorter
+ * and has therefore been omitted from smgrtruncate's physical work list.
+ */
+static void
+ResetTruncatedSelectors(SMgrRelation reln, BlockNumber nblocks, int flags)
+{
+	if (flags & SMGR_TRUNCATE_HEAP)
+		UmResetSelectorTail(reln, MAIN_FORKNUM, nblocks);
+	if (flags & SMGR_TRUNCATE_FSM)
+		UmResetSelectorTail(reln, FSM_FORKNUM,
+							FreeSpaceMapTruncationLength(nblocks));
+	if (flags & SMGR_TRUNCATE_VM)
+		UmResetSelectorTail(reln, VISIBILITYMAP_FORKNUM,
+							visibilitymap_truncation_length(nblocks));
+}
+#endif
 
 /*
  * AddPendingSync
@@ -422,6 +445,9 @@ RelationTruncate(Relation rel, BlockNumber nblocks)
 	 * corresponding files on disk.
 	 */
 	smgrtruncate(RelationGetSmgr(rel), forks, nforks, old_blocks, blocks);
+#ifdef USE_UMBRA
+	ResetTruncatedSelectors(RelationGetSmgr(rel), nblocks, SMGR_TRUNCATE_ALL);
+#endif
 
 	END_CRIT_SECTION();
 
@@ -1074,12 +1100,13 @@ smgr_redo(XLogReaderState *record)
 		}
 
 		/* Do the real work to truncate relation forks */
+		START_CRIT_SECTION();
 		if (nforks > 0)
-		{
-			START_CRIT_SECTION();
 			smgrtruncate(reln, forks, nforks, old_blocks, blocks);
-			END_CRIT_SECTION();
-		}
+#ifdef USE_UMBRA
+		ResetTruncatedSelectors(reln, xlrec->blkno, xlrec->flags);
+#endif
+		END_CRIT_SECTION();
 
 		/*
 		 * Update upper-level FSM pages to account for the truncation. This is

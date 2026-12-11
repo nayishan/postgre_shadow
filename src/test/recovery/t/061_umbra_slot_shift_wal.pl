@@ -6,6 +6,7 @@ use strict;
 use warnings FATAL => 'all';
 
 use Fcntl qw(SEEK_SET);
+use File::Copy qw(copy);
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
@@ -172,7 +173,83 @@ is(read_active_slot($map_path, $block_size, $target_block), 1,
 $node->safe_psql(
 	'postgres', q[
 DELETE FROM umbra_slot_shift_wal;
+CHECKPOINT;
 VACUUM (TRUNCATE, DISABLE_PAGE_SKIPPING) umbra_slot_shift_wal;
+]);
+is(-s ($node->data_dir . "/$relpath"), 0,
+	'VACUUM truncated the same MAIN fork before the crash');
+$node->stop('immediate');
+
+# Recreate the crash window: the data fork already reached EOF, while the
+# durable selector page still describes the old lifetime.  The first group
+# stores FSM, VM, MAIN in that order.  Entry 3 is past all three cutoffs.
+open(my $stale, '+<:raw', $map_path) or die "open $map_path: $!";
+for my $fork_page (0 .. 2)
+{
+	seek($stale, $fork_page * $block_size, SEEK_SET) or die "seek: $!";
+	read($stale, my $byte, 1) == 1 or die "read: $!";
+	seek($stale, $fork_page * $block_size, SEEK_SET) or die "seek: $!";
+	print {$stale} chr((ord($byte) & 0x3f) | 0x80) or die "write: $!";
+}
+close($stale) or die "close: $!";
+$node->backup_fs_cold('before_truncate_redo');
+
+$node->start;
+$node->safe_psql('postgres', 'CHECKPOINT');
+open(my $replayed, '<:raw', $map_path) or die "open $map_path: $!";
+for my $fork_page (0 .. 2)
+{
+	seek($replayed, $fork_page * $block_size, SEEK_SET) or die "seek: $!";
+	read($replayed, my $byte, 1) == 1 or die "read: $!";
+	is(ord($byte) >> 6, 0, "truncate redo clears selector 3 on MAP page $fork_page");
+}
+close($replayed) or die "close: $!";
+is(read_active_slot($map_path, $block_size, $target_block), 0,
+	'truncate clears the old MAIN selector before regrowth');
+
+# Replay the identical WAL from the same crash snapshot, this time with
+# the final selector pages already durable. The entire MAP must be stable.
+my $repeat = PostgreSQL::Test::Cluster->new('repeat_truncate');
+$repeat->init_from_backup($node, 'before_truncate_redo');
+my $repeat_map = $repeat->data_dir . "/${relpath}_map";
+copy($map_path, $repeat_map) or die "copy $map_path: $!";
+$repeat->start;
+$repeat->safe_psql('postgres', 'CHECKPOINT');
+ok(slurp_file($repeat_map) eq slurp_file($map_path),
+	'replaying truncate again preserves the complete selector fork');
+# Exercise the primary path at a non-byte-aligned boundary. Keep block 0
+# live and truncate block 1; their selectors share the same byte.
+$repeat->safe_psql('postgres', q[
+CREATE TABLE tail_boundary(id int, payload text)
+  WITH (fillfactor = 50, autovacuum_enabled = false);
+ALTER TABLE tail_boundary ALTER COLUMN payload SET STORAGE PLAIN;
+INSERT INTO tail_boundary
+  SELECT g, repeat('x', current_setting('block_size')::int / 3)
+  FROM generate_series(1, 2) g;
+CHECKPOINT;
+UPDATE tail_boundary SET id = id + 10;
+VACUUM (FREEZE) tail_boundary;
+CHECKPOINT;
+]);
+my $boundary_path = $repeat->data_dir . '/' . $repeat->safe_psql('postgres',
+	q[SELECT pg_relation_filepath('tail_boundary')]);
+my $before = read_active_slot("${boundary_path}_map", $block_size, 0);
+cmp_ok($before, '>', 0, 'retained page starts in a nonzero slot');
+cmp_ok(read_active_slot("${boundary_path}_map", $block_size, 1), '>', 0,
+	'removed page starts in a nonzero slot');
+$repeat->safe_psql('postgres', q[
+DELETE FROM tail_boundary WHERE id = 12;
+VACUUM (TRUNCATE, DISABLE_PAGE_SKIPPING) tail_boundary;
+CHECKPOINT;
+]);
+is(-s $boundary_path, 3 * $block_size, 'one logical MAIN block remains');
+is(read_active_slot("${boundary_path}_map", $block_size, 0), $before,
+	'primary truncate preserves the adjacent live selector');
+is(read_active_slot("${boundary_path}_map", $block_size, 1), 0,
+	'primary truncate resets the removed selector before extension');
+$repeat->stop;
+
+$node->safe_psql('postgres', q[
 INSERT INTO umbra_slot_shift_wal VALUES (2, 'regrown');
 CHECKPOINT;
 ]);

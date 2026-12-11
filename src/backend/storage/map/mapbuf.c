@@ -617,6 +617,50 @@ MapResetActiveSlots(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 	}
 }
 
+/*
+ * The truncate WAL is already flushed.  Clear only existing selector pages
+ * of this fork, preserving entries below the new EOF in the boundary byte.
+ * The data fork's observed length may reflect a later truncate during redo.
+ */
+void
+MapResetSelectorTail(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
+					 ForkNumber forknum, BlockNumber first)
+{
+	BlockNumber map_eof;
+	uint64		index = first / UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
+	unsigned	entry = first % UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
+
+	Assert(CritSectionCount > 0);
+	if (!umfile_exists(ctx, UMBRA_METADATA_FORKNUM))
+		return;
+	map_eof = umfile_nblocks(ctx, UMBRA_METADATA_FORKNUM);
+	for (; index <= MaxBlockNumber / UMBRA_MAP_SELECTOR_ENTRIES_PER_PAGE;
+		 index++, entry = 0)
+	{
+		BlockNumber map_block = MapSelectorPageBlock(forknum, index);
+		MapPageBuffer buffer;
+		uint8	   *page;
+		unsigned	bit = entry * UMBRA_MAP_SELECTOR_BITS;
+		unsigned	byte = bit / BITS_PER_BYTE;
+		uint8		mask = (1U << (bit % BITS_PER_BYTE)) - 1;
+
+		if (map_block >= map_eof)
+			break;
+		buffer = MapPageBufferReadRaw(ctx, rlocator, map_block, false, false,
+									  LW_EXCLUSIVE);
+		Assert(buffer.desc != NULL);
+		page = (uint8 *) MapPageBufferGetData(buffer);
+		if ((page[byte] & ~mask) != 0 ||
+			!pg_memory_is_all_zeros(page + byte + 1, BLCKSZ - byte - 1))
+		{
+			page[byte] &= mask;
+			memset(page + byte + 1, 0, BLCKSZ - byte - 1);
+			MapPageMarkBufferDirty(buffer, InvalidXLogRecPtr, false);
+		}
+		MapPageReleaseBuffer(buffer);
+	}
+}
+
 void
 MapPublishSlotShift(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
 					ForkNumber forknum, BlockNumber logical_block,

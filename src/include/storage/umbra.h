@@ -169,6 +169,8 @@ extern void umwriteback(SMgrRelation reln, ForkNumber forknum,
 extern void umwritebackphysical(SMgrRelation reln, ForkNumber forknum,
 								BlockNumber blocknum, BlockNumber nblocks);
 extern BlockNumber umnblocks(SMgrRelation reln, ForkNumber forknum);
+extern void UmResetSelectorTail(SMgrRelation reln, ForkNumber forknum,
+								BlockNumber first);
 extern void umtruncate(SMgrRelation reln, ForkNumber forknum,
 					   BlockNumber old_blocks, BlockNumber nblocks);
 extern void umimmedsync(SMgrRelation reln, ForkNumber forknum);

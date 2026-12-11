@@ -274,6 +274,16 @@ GetRecordedFreeSpace(Relation rel, BlockNumber heapBlk)
 	return fsm_space_cat_to_avail(cat);
 }
 
+/* Logical FSM length at a heap truncation boundary, independent of disk EOF. */
+BlockNumber
+FreeSpaceMapTruncationLength(BlockNumber nheapblocks)
+{
+	uint16		slot;
+	FSMAddress	addr = fsm_get_location(nheapblocks, &slot);
+
+	return fsm_logical_to_physical(addr) + (slot != 0);
+}
+
 /*
  * FreeSpaceMapPrepareTruncateRel - prepare for truncation of a relation.
  *
@@ -302,6 +312,7 @@ FreeSpaceMapPrepareTruncateRel(Relation rel, BlockNumber nblocks)
 
 	/* Get the location in the FSM of the first removed heap block */
 	first_removed_address = fsm_get_location(nblocks, &first_removed_slot);
+	new_nfsmblocks = FreeSpaceMapTruncationLength(nblocks);
 
 	/*
 	 * Zero out the tail of the last remaining FSM page. If the slot
@@ -348,16 +359,9 @@ FreeSpaceMapPrepareTruncateRel(Relation rel, BlockNumber nblocks)
 		END_CRIT_SECTION();
 
 		UnlockReleaseBuffer(buf);
-
-		new_nfsmblocks = fsm_logical_to_physical(first_removed_address) + 1;
 	}
-	else
-	{
-		new_nfsmblocks = fsm_logical_to_physical(first_removed_address);
-		if (smgrnblocks(RelationGetSmgr(rel), FSM_FORKNUM) <= new_nfsmblocks)
-			return InvalidBlockNumber;	/* nothing to do; the FSM was already
-										 * smaller */
-	}
+	else if (smgrnblocks(RelationGetSmgr(rel), FSM_FORKNUM) <= new_nfsmblocks)
+		return InvalidBlockNumber;	/* FSM was already smaller */
 
 	return new_nfsmblocks;
 }

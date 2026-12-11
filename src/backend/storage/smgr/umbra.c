@@ -600,6 +600,14 @@ umnblocks(SMgrRelation reln, ForkNumber forknum)
 }
 
 void
+UmResetSelectorTail(SMgrRelation reln, ForkNumber forknum, BlockNumber first)
+{
+	if (um_uses_selector_slots(reln, forknum))
+		MapResetSelectorTail(um_get_filectx(reln), reln->smgr_rlocator,
+							 forknum, first);
+}
+
+void
 umtruncate(SMgrRelation reln, ForkNumber forknum,
 		   BlockNumber old_blocks, BlockNumber nblocks)
 {

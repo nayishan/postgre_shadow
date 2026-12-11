@@ -44,6 +44,8 @@ extern uint8 MapGetActiveSlot(UmbraFileContext *ctx,
 						  RelFileLocatorBackend rlocator,
 						  ForkNumber forknum,
 						  BlockNumber logical_block);
+extern void MapResetSelectorTail(UmbraFileContext *ctx, RelFileLocatorBackend rlocator,
+								 ForkNumber forknum, BlockNumber first);
 extern void MapEnsureActiveSlotPages(UmbraFileContext *ctx,
 									 RelFileLocatorBackend rlocator,
 								 ForkNumber forknum,
